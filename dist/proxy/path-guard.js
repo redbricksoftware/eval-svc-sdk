@@ -68,7 +68,7 @@ export function validateAndStripProxyPath(rawPathname, stripPrefix, blockedPrefi
     const lower = normalized.toLowerCase();
     for (const rawBlocked of blockedPrefixes) {
         const blocked = (rawBlocked.replace(/\/+$/, '') || '/').toLowerCase();
-        if (lower === blocked || lower.startsWith(`${blocked}/`)) {
+        if (blocked === '/' || lower === blocked || lower.startsWith(`${blocked}/`)) {
             return { ok: false, status: 403, message: 'internal paths are not proxied' };
         }
     }

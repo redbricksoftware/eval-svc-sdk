@@ -645,4 +645,154 @@ describe('EvalSvcClient', () => {
     await expect(client.apiKeys.create({ name: 'ci', role: 'viewer' })).resolves.toMatchObject({ plaintext: 'eval_mcp_b_secret' });
     await expect(client.apiKeys.revoke('k2')).resolves.toMatchObject({ id: 'k2' });
   });
+
+  it('rejects empty baseUrl on construction', () => {
+    expect(() => createEvalSvcClient({ baseUrl: '' })).toThrow('EvalSvcClient requires a non-empty baseUrl');
+  });
+
+  it('serializes list query filters, optional params, and runs.listCells filters accurately', async () => {
+    const urls: string[] = [];
+    const fetchMock = jest.fn<typeof fetch>().mockImplementation(async (input) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ items: [], nextCursor: null }), { status: 200 });
+    });
+
+    const client = createEvalSvcClient({
+      baseUrl: 'http://eval-svc:3002',
+      internalToken: 'tok',
+      fetch: fetchMock,
+    });
+
+    await client.testCases.list();
+    await client.testCases.list({
+      tags: [],
+      search: 'optic',
+      evalType: EvalTypeENUM.JSON_EXACT,
+      enabledOnly: false,
+      limit: 25,
+      cursor: 'cur-1',
+    });
+    await client.testCases.listRuns('tc-1');
+    await client.testCases.listRuns('tc-1', { cursor: 'r-cur' });
+    await client.runs.listCells('run-1', {
+      status: EvalRunCellStatusENUM.FAILED,
+      provider: EvalProviderENUM.OPENAI,
+      modelId: 'gpt-4o',
+    });
+
+    expect(urls).toEqual([
+      'http://eval-svc:3002/test-cases',
+      'http://eval-svc:3002/test-cases?search=optic&evalType=JSON_EXACT&limit=25&cursor=cur-1',
+      'http://eval-svc:3002/test-cases/tc-1/runs',
+      'http://eval-svc:3002/test-cases/tc-1/runs?cursor=r-cur',
+      'http://eval-svc:3002/runs/run-1/cells?status=FAILED&provider=OPENAI&modelId=gpt-4o',
+    ]);
+  });
+
+  it('handles Blob uploads, omitted filenames, binary upload errors, and missing download content-type', async () => {
+    const fetchMock = jest.fn<typeof fetch>()
+      .mockImplementationOnce(async (_input, init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          mimeType: 'image/png',
+          dataBase64: 'AQID',
+        });
+        return new Response(JSON.stringify({ id: 'att-b64' }), { status: 201 });
+      })
+      .mockImplementationOnce(async (_input, init) => {
+        const form = init?.body as FormData;
+        const file = form.get('file') as File;
+        expect(file.name).toBe('upload');
+        expect(file.type).toBe('image/png');
+        return new Response(JSON.stringify({ id: 'att-blob' }), { status: 201 });
+      })
+      .mockImplementationOnce(async () => new Response('unsupported media', { status: 415 }))
+      .mockImplementationOnce(async () => new Response(new Uint8Array([1, 2]), { status: 200 }));
+
+    const client = createEvalSvcClient({
+      baseUrl: 'http://eval-svc:3002',
+      internalToken: 'tok',
+      fetch: fetchMock,
+    });
+
+    await expect(
+      client.uploadAttachment({ mimeType: 'image/png', dataBase64: 'AQID' }),
+    ).resolves.toEqual({ id: 'att-b64' });
+
+    await expect(
+      client.uploadAttachment({
+        mimeType: 'image/png',
+        data: new Blob([new Uint8Array([9, 8])], { type: 'image/png' }),
+      }),
+    ).resolves.toEqual({ id: 'att-blob' });
+
+    await expect(
+      client.uploadAttachment({
+        mimeType: 'image/png',
+        data: new ArrayBuffer(2),
+      }),
+    ).rejects.toMatchObject({
+      status: 415,
+      message: 'unsupported media',
+    });
+
+    const dl = await client.getAttachment('att-no-ct');
+    expect(dl.mimeType).toBe('application/octet-stream');
+    expect(dl.byteSize).toBe(2);
+    expect(dl.cacheControl).toBeNull();
+  });
+
+  it('aborts non-streaming requests on timeoutMs and surfaces empty/plain-text error bodies', async () => {
+    const fetchMock = jest.fn<typeof fetch>()
+      .mockImplementationOnce(async (_input, init) => {
+        await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('request timed out')));
+        });
+        return new Response('never');
+      })
+      .mockResolvedValueOnce(new Response('', { status: 500 }))
+      .mockResolvedValueOnce(new Response('bad gateway text', { status: 502 }));
+
+    const client = createEvalSvcClient({
+      baseUrl: 'http://eval-svc:3002',
+      internalToken: 'tok',
+      timeoutMs: 15,
+      fetch: fetchMock,
+    });
+
+    await expect(client.testCases.get('slow')).rejects.toThrow('request timed out');
+    await expect(client.testCases.get('empty-err')).rejects.toMatchObject({
+      status: 500,
+      message: 'eval-svc returned HTTP 500',
+    });
+    await expect(client.testCases.get('text-err')).rejects.toMatchObject({
+      status: 502,
+      message: 'bad gateway text',
+    });
+  });
+
+  it('propagates mid-stream external AbortSignal in waitForCompletion', async () => {
+    const external = new AbortController();
+    const fetchMock = jest.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"type":"cell.status","cellId":"c-1","status":"RUNNING"}\n\n'));
+          init?.signal?.addEventListener('abort', () => {
+            controller.error(init.signal?.reason ?? new Error('aborted'));
+          });
+        },
+      });
+      setTimeout(() => external.abort(new Error('user navigated away')), 10);
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+
+    const client = createEvalSvcClient({
+      baseUrl: 'http://eval-svc:3002',
+      internalToken: 'tok',
+      fetch: fetchMock,
+    });
+
+    await expect(client.runs.waitForCompletion('run-live', { signal: external.signal })).rejects.toThrow(
+      'user navigated away',
+    );
+  });
 });

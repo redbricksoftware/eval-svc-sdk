@@ -87,4 +87,38 @@ describe('parseSseStream', () => {
 
     await expect(iterate()).rejects.toThrow(/exceeded maximum size/);
   });
+
+  it('picks whichever delimiter (CRLF or LF) occurs first in the same buffer and ignores trailing comments', async () => {
+    const body = streamFromChunks([
+      'data: {"type":"a"}\r\n\r\ndata: {"type":"b"}\n\ndata: {"type":"c"}\n\ndata: {"type":"d"}\r\n\r\n: trailing-comment',
+    ]);
+
+    const events: unknown[] = [];
+    for await (const ev of parseSseStream(body)) {
+      events.push(ev);
+    }
+
+    expect(events).toEqual([{ type: 'a' }, { type: 'b' }, { type: 'c' }, { type: 'd' }]);
+  });
+
+  it('swallows reader.cancel rejection on early consumer break', async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"type":"first"}\n\n'));
+        controller.enqueue(encoder.encode('data: {"type":"second"}\n\n'));
+      },
+      cancel() {
+        return Promise.reject(new Error('cancel failed'));
+      },
+    });
+
+    const seen: unknown[] = [];
+    for await (const ev of parseSseStream(body)) {
+      seen.push(ev);
+      break;
+    }
+
+    expect(seen).toEqual([{ type: 'first' }]);
+  });
 });

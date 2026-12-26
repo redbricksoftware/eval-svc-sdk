@@ -89,5 +89,25 @@ describe('path-guard adversarial matrix', () => {
       path: '/test-cases',
       isSse: false,
     });
+    expect(validateAndStripProxyPath('/../../test-cases', undefined)).toEqual({
+      ok: true,
+      path: '/test-cases',
+      isSse: false,
+    });
+    expect(validateAndStripProxyPath('/admin/eval-svc/test-cases', 'admin/eval-svc/')).toEqual({
+      ok: true,
+      path: '/test-cases',
+      isSse: false,
+    });
+    expect(validateAndStripProxyPath('/', undefined, ['/'])).toEqual({
+      ok: false,
+      status: 403,
+      message: 'internal paths are not proxied',
+    });
+    expect(validateAndStripProxyPath('/anything', undefined, ['/'])).toEqual({
+      ok: false,
+      status: 403,
+      message: 'internal paths are not proxied',
+    });
   });
 });

@@ -450,4 +450,304 @@ describe('proxy hardening', () => {
     );
     expect(hbRes.getBody()).toContain(': ping');
   });
+
+  it('fetch-proxy covers SSE 503/500/4xx text-plain/empty-body, SSE client cancel & mid-stream error, and Accept forwarding', async () => {
+    const cancelSpy = jest.fn(async () => undefined);
+    const fetchMock = jest.fn<typeof fetch>()
+      .mockImplementationOnce(async (_url, init) => {
+        expect(new Headers(init?.headers).get('Accept')).toBe('text/event-stream');
+        return new Response(new ReadableStream({ cancel: cancelSpy }), { status: 503 });
+      })
+      .mockResolvedValueOnce(new Response(new ReadableStream({ cancel: cancelSpy }), { status: 500 }))
+      .mockResolvedValueOnce(new Response('forbidden text', { status: 403, headers: { 'content-type': 'text/plain' } }))
+      .mockResolvedValueOnce(new Response('', { status: 404, headers: { 'content-type': 'application/json' } }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('data: {"type":"a"}\n\n'));
+              controller.error(new Error('upstream drop'));
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ),
+      )
+      .mockImplementationOnce(async () => {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('data: {"type":"open"}\n\n'));
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        );
+      });
+
+    const handler = createFetchProxyHandler({
+      baseUrl: 'http://eval-svc:3002',
+      internalToken: 'tok',
+      sseHeartbeatMs: 60_000,
+      fetch: fetchMock,
+    });
+
+    const res503 = await handler(
+      new Request('http://app.local/runs/r1/events', { headers: { Accept: 'text/event-stream' } }),
+    );
+    expect(res503.status).toBe(503);
+    expect(await res503.json()).toEqual({
+      message: 'eval-svc is temporarily unavailable',
+      upstreamStatus: 503,
+    });
+
+    const res500 = await handler(new Request('http://app.local/runs/r1/events'));
+    expect(res500.status).toBe(502);
+    expect(cancelSpy).toHaveBeenCalledTimes(2);
+
+    const res403 = await handler(new Request('http://app.local/runs/r1/events'));
+    expect(res403.status).toBe(403);
+    expect(res403.headers.get('content-type')).toBe('text/plain');
+    expect(await res403.text()).toBe('forbidden text');
+
+    const res404 = await handler(new Request('http://app.local/runs/r1/events'));
+    expect(res404.status).toBe(404);
+    expect(await res404.json()).toEqual({ message: 'eval-svc returned 404' });
+
+    const errStreamRes = await handler(new Request('http://app.local/runs/r1/events'));
+    await expect(errStreamRes.text()).rejects.toThrow('eval-svc SSE stream error');
+
+    const clientCtrl = new AbortController();
+    const cancelRes = await handler(
+      new Request('http://app.local/runs/r1/events', { signal: clientCtrl.signal }),
+    );
+    const reader = cancelRes.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain('open');
+    clientCtrl.abort();
+    await reader.cancel('done');
+  });
+
+  it('fetch-proxy covers null request.body handling, body read errors, non-SSE 503/abort, and /ai/chat cancel & error', async () => {
+    const fetchMock = jest.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{"ok":true}', { status: 200 }))
+      .mockResolvedValueOnce(new Response(new ReadableStream(), { status: 503 }))
+      .mockImplementationOnce(async (_u, init) => {
+        await new Promise((_r, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted'))));
+        return new Response('never');
+      })
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('chunk-a'));
+              controller.error(new Error('chat boom'));
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('chunk-1'));
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const handler = createFetchProxyHandler({
+      baseUrl: 'http://eval-svc:3002',
+      internalToken: 'tok',
+      maxBodyBytes: 4,
+      fetch: fetchMock,
+    });
+
+    // POST with null body (within limit)
+    const emptyPostRes = await handler(new Request('http://app.local/test-cases', { method: 'POST' }));
+    expect(emptyPostRes.status).toBe(200);
+
+    // POST with null body and arrayBuffer exceeding limit
+    const fakeLargeNullReq = {
+      url: 'http://app.local/test-cases',
+      method: 'POST',
+      headers: new Headers(),
+      body: null,
+      signal: new AbortController().signal,
+      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4, 5]).buffer,
+    } as unknown as Request;
+    expect((await handler(fakeLargeNullReq)).status).toBe(413);
+
+    // POST whose body stream errors mid-read rethrows and cleans up
+    const badStreamReq = {
+      url: 'http://app.local/test-cases',
+      method: 'POST',
+      headers: new Headers(),
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new Error('client read failed'));
+        },
+      }),
+      signal: new AbortController().signal,
+    } as unknown as Request;
+    await expect(handler(badStreamReq)).rejects.toThrow('client read failed');
+
+    // Non-SSE upstream 503
+    const res503 = await handler(new Request('http://app.local/test-cases'));
+    expect(res503.status).toBe(503);
+
+    // Mid-flight client abort returns 502 with cleanup
+    const abortCtrl = new AbortController();
+    setTimeout(() => abortCtrl.abort('gone'), 10);
+    const abortedRes = await handler(
+      new Request('http://app.local/test-cases', { signal: abortCtrl.signal }),
+    );
+    expect(abortedRes.status).toBe(502);
+
+    // /ai/chat upstream stream error propagates
+    const errChat = await handler(new Request('http://app.local/ai/chat', { method: 'POST', body: '{}' }));
+    await expect(errChat.text()).rejects.toThrow('chat boom');
+
+    // /ai/chat consumer cancel cleans up cleanly
+    const cancelChat = await handler(new Request('http://app.local/ai/chat', { method: 'POST', body: '{}' }));
+    const chatReader = cancelChat.body!.getReader();
+    await chatReader.read();
+    await chatReader.cancel('client stopped');
+  });
+
+  it('node-proxy covers headersSent guard, destroyed SSE res, SSE 503/text-plain/mid-stream error, client abort, non-SSE 500, and /ai/chat error', async () => {
+    const cancelSpy = jest.fn(async () => undefined);
+    const fetchMock = jest.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(new ReadableStream({ cancel: cancelSpy }), { status: 503 }))
+      .mockResolvedValueOnce(new Response('', { status: 404, headers: { 'content-type': 'text/plain' } }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('data: {"type":"x"}\n\n'));
+              controller.error(new Error('sse read error'));
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ),
+      )
+      .mockImplementationOnce(async (_u, init) => {
+        expect(new Headers(init?.headers).get('Accept')).toBe('application/json');
+        expect(new Headers(init?.headers).get('Content-Type')).toBe('application/json');
+        expect(new Headers(init?.headers).get('X-Kf-User-Id')).toBeNull();
+        return new Response(new ReadableStream({ cancel: cancelSpy }), { status: 500 });
+      })
+      .mockImplementationOnce(async (_u, init) => {
+        await new Promise((_r, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('client closed'))));
+        return new Response('never');
+      })
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.error(new Error('ai pipe failed'));
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ),
+      );
+
+    const handler = createNodeProxyHandler({
+      baseUrl: 'http://eval-svc:3002',
+      internalToken: 'tok',
+      getUserId: () => 'not-a-uuid',
+      fetch: fetchMock,
+    });
+
+    // headersSent already true on writeJson
+    const sentRes = createMockRes();
+    Object.defineProperty(sentRes.res, 'headersSent', { value: true });
+    await handler(
+      Object.assign(Readable.from([]), { url: '/internal/secret', headers: {} }) as unknown as NodeProxyRequest,
+      sentRes.res,
+    );
+    expect(sentRes.isEnded()).toBe(true);
+
+    // Destroyed SSE response short-circuits before fetch
+    const destroyedRes = createMockRes();
+    Object.defineProperty(destroyedRes.res, 'destroyed', { value: true });
+    await handler(
+      Object.assign(Readable.from([]), { method: 'GET', url: '/runs/r1/events', headers: {} }) as unknown as NodeProxyRequest,
+      destroyedRes.res,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // SSE 503
+    const sse503 = createMockRes();
+    await handler(
+      Object.assign(Readable.from([]), { method: 'GET', url: '/runs/r1/events', headers: {} }) as unknown as NodeProxyRequest,
+      sse503.res,
+    );
+    expect(sse503.getStatus()).toBe(503);
+
+    // SSE 404 text/plain with empty body
+    const sse404 = createMockRes();
+    await handler(
+      Object.assign(Readable.from([]), { method: 'GET', url: '/runs/r1/events', headers: {} }) as unknown as NodeProxyRequest,
+      sse404.res,
+    );
+    expect(sse404.getStatus()).toBe(404);
+    expect(sse404.getHeaders()['content-type']).toBe('text/plain');
+    expect(JSON.parse(sse404.getBody())).toEqual({ message: 'eval-svc returned 404' });
+
+    // SSE mid-stream error destroys response
+    const sseErr = createMockRes();
+    const destroySpy = jest.spyOn(sseErr.res, 'destroy');
+    await handler(
+      Object.assign(Readable.from([]), { method: 'GET', url: '/runs/r1/events', headers: {} }) as unknown as NodeProxyRequest,
+      sseErr.res,
+    );
+    expect(destroySpy).toHaveBeenCalled();
+
+    // Non-SSE POST with Buffer body, no Content-Type (defaults to JSON), Accept header, upstream 500 -> 502
+    const bufPost = createMockRes();
+    await handler(
+      Object.assign(Readable.from([]), {
+        method: 'POST',
+        url: '/test-cases',
+        headers: { accept: 'application/json' },
+        body: Buffer.from('{"a":1}'),
+      }) as unknown as NodeProxyRequest,
+      bufPost.res,
+    );
+    expect(bufPost.getStatus()).toBe(502);
+    expect(cancelSpy).toHaveBeenCalledTimes(2);
+
+    // Non-SSE client closes mid-flight -> returns silently
+    const closedRes = createMockRes();
+    setTimeout(() => closedRes.res.emit('close'), 10);
+    await handler(
+      Object.assign(Readable.from([]), { method: 'GET', url: '/test-cases', headers: {} }) as unknown as NodeProxyRequest,
+      closedRes.res,
+    );
+
+    // /ai/chat pipeline error destroys/ends response cleanly
+    const chatErrRes = createMockRes();
+    await handler(
+      Object.assign(Readable.from([]), { method: 'POST', url: '/ai/chat', headers: {} }) as unknown as NodeProxyRequest,
+      chatErrRes.res,
+    );
+    expect(chatErrRes.res.destroyed).toBe(true);
+
+    // Body read throwing unexpected error rethrows and cleans up abort listener
+    const badReq = {
+      method: 'POST',
+      url: '/test-cases',
+      headers: {},
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            throw new Error('socket reset');
+          },
+        };
+      },
+    } as unknown as NodeProxyRequest;
+    const badRes = createMockRes();
+    await expect(handler(badReq, badRes.res)).rejects.toThrow('socket reset');
+  });
 });
