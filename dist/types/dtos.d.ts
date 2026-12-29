@@ -275,7 +275,7 @@ export interface EvalSettingsResolved {
     openaiApiKey: string | null;
     geminiApiKey: string | null;
 }
-export declare const EVAL_SETTINGS_SINGLETON_ID: '00000000-0000-0000-0000-000000000001';
+export declare const EVAL_SETTINGS_SINGLETON_ID: "00000000-0000-0000-0000-000000000001";
 export declare function apiKeyForProvider(settings: EvalSettingsResolved, provider: EvalProviderENUM): string | null;
 export interface CatalogModelDTO {
     modelId: string;
