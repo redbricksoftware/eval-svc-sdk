@@ -125,6 +125,10 @@ npm test               # typecheck:test + jest unit tests
 npm run check:dist     # rebuild dist/ and fail if git diff detects drift
 ```
 
+## Contributing
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
 [MIT](./LICENSE)
